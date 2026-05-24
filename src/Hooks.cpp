@@ -1,5 +1,6 @@
 #include "PCH.h"
 #include "Hooks.h"
+#include "Config.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #    define WIN32_LEAN_AND_MEAN
@@ -69,13 +70,43 @@ namespace MusicalChairnt
     static std::atomic<std::uint64_t> g_calls{ 0 };
     static std::atomic<std::uint64_t> g_preventedHops{ 0 };
 
+    // Whether the keep-seat rule applies to this NPC.
+    //   - Followers / player-teammates: always managed (override; a recruited
+    //     server sits with you instead of working).
+    //   - Excluded-faction NPCs (inn servers, bards, guards, ...): not managed,
+    //     so they sandbox/move freely as their job requires.
+    //   - Everyone else (patrons): managed (stay put).
+    bool ShouldManage(RE::Actor* a_actor)
+    {
+        if (!a_actor) {
+            return true;
+        }
+        if (a_actor->IsPlayerTeammate()) {
+            return true;  // follower override
+        }
+        for (auto* faction : Config::ExcludedFactions()) {
+            if (faction && a_actor->IsInFaction(faction)) {
+                return false;  // working NPC -> let it move
+            }
+        }
+        return true;
+    }
+
     std::uint32_t HookSelector(std::uintptr_t a_execState, std::uintptr_t a_actor)
     {
+        auto* actor = reinterpret_cast<RE::Actor*>(a_actor);
+        const bool isActor = actor && actor->GetFormType() == RE::FormType::ActorCharacter;
+
         if (g_calls.fetch_add(1, std::memory_order_relaxed) == 0) {
-            logger::info("[hook] selector fired for the first time - hook is live");
+            logger::info("[hook] selector fired for the first time - hook is live (sample actor: {})",
+                isActor ? actor->GetDisplayFullName() : "<non-actor>");
         }
 
         const std::uint32_t enginePick = RealSelector(a_execState, a_actor);
+
+        if (isActor && !ShouldManage(actor)) {
+            return enginePick;  // role-excluded (or its job needs movement) -> vanilla sandbox
+        }
 
         constexpr std::uint32_t kInvalidHandle = 0;  // ObjectRefHandle "none"
         const auto curHandle = read_at<std::uint32_t>(a_execState, ExecState::kCurrentHandle);

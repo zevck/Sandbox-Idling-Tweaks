@@ -24,6 +24,8 @@ add_commonlibsse_plugin(${PROJECT_NAME}
         src/plugin.cpp
         src/Hooks.h
         src/Hooks.cpp
+        src/Config.h
+        src/Config.cpp
 )
 
 target_include_directories(${PROJECT_NAME} PRIVATE src)
@@ -36,6 +38,10 @@ find_path(DETOURS_INCLUDE_DIRS "detours/detours.h")
 find_library(DETOURS_LIBRARY detours REQUIRED)
 target_include_directories(${PROJECT_NAME} PRIVATE ${DETOURS_INCLUDE_DIRS})
 target_link_libraries(${PROJECT_NAME} PRIVATE ${DETOURS_LIBRARY})
+
+# SimpleIni (header-only) for the user-editable config.
+find_path(SIMPLEINI_INCLUDE_DIRS "SimpleIni.h")
+target_include_directories(${PROJECT_NAME} PRIVATE ${SIMPLEINI_INCLUDE_DIRS})
 
 if(MSVC)
     # /Zc:preprocessor is required for CommonLibSSE-NG's STATIC_ASSERT_SIZE macros.

@@ -1,5 +1,6 @@
 #include "PCH.h"
 #include "Hooks.h"
+#include "Config.h"
 
 #include <spdlog/sinks/basic_file_sink.h>
 
@@ -31,6 +32,13 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
         REL::Module::get().version().string());
 
     MusicalChairnt::Hooks::Install();
+
+    // Resolve the excluded-faction config once game data is available.
+    SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
+        if (a_msg->type == SKSE::MessagingInterface::kDataLoaded) {
+            MusicalChairnt::Config::Load();
+        }
+    });
 
     logger::info("Musical Chairn't loaded.");
     return true;

@@ -15,3 +15,4 @@ CMakeFiles/
 *.dll
 skyrimse.ppj
 SkyrimSE.code-workspace
+*.pdb
