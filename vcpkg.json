@@ -1,0 +1,18 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg/master/scripts/vcpkg.schema.json",
+  "name": "musical-chairnt",
+  "version-string": "1.0.0",
+  "description": "Stops NPCs from playing musical chairs with sandbox furniture.",
+  "supports": "windows & x64",
+  "builtin-baseline": "ee12231b20c95013c6638d845d04c91559a1d1ff",
+  "dependencies": [
+    { "name": "directxmath", "version>=": "2025-04-03" },
+    { "name": "detours" },
+    { "name": "directxtk", "version>=": "2025-10-27" },
+    { "name": "fmt", "version>=": "12.1.0" },
+    { "name": "openvr" },
+    { "name": "rapidcsv", "version>=": "8.90" },
+    { "name": "spdlog", "version>=": "1.16.0" },
+    { "name": "xbyak", "version>=": "7.28" }
+  ]
+}

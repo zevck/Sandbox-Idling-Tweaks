@@ -1,0 +1,17 @@
+# Build output
+/build/
+/out/
+/.vs/
+*.user
+
+# vcpkg
+/vcpkg_installed/
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+/.claude
+/lib
+*.dll
+skyrimse.ppj
+SkyrimSE.code-workspace
