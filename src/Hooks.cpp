@@ -245,31 +245,38 @@ namespace MusicalChairnt
         std::uint32_t result;
         int decision;  // 0 adopt-new, 1 stay-seated, 2 steer-back, 3 chosen-seat-gone
 
+        // Counter NPCs (innkeepers) HIGHLY PREFER a counter marker but are not hard-limited to one:
+        // if a counter marker is among the candidates we steer them there; if none is available we
+        // let them sandbox normally (sit/lean) instead of standing frozen (which is what happened
+        // when an inn's counter used a marker form not in CounterMarkers). firstCounter resolves
+        // base forms, so compute it once.
+        const std::uint32_t fc = counterNPC ? firstCounter() : 0xFFFFFFFFu;
+        const bool counterAvail = (fc != 0xFFFFFFFFu);
+
         {
             std::scoped_lock lock(g_seatMtx);
             // The seat we want this NPC in: the one they currently occupy, else the one
             // we've been steering them toward across this sandbox session.
             const std::uint32_t chosen = (curHandle != 0) ? curHandle : g_chosenSeat[id];
             std::uint32_t chosenIdx = findIdx(chosen);
-            if (counterNPC && chosenIdx != 0xFFFFFFFFu && !isCounter(chosenIdx)) {
-                chosenIdx = 0xFFFFFFFFu;  // current/chosen spot isn't a counter -> redirect to one
+            // Only pull a counter NPC off a non-counter spot when a counter is actually available;
+            // otherwise leave them be (no churn, no freeze).
+            if (counterAvail && chosenIdx != 0xFFFFFFFFu && !isCounter(chosenIdx)) {
+                chosenIdx = 0xFFFFFFFFu;  // a counter is free -> redirect to it
             }
             if (chosenIdx != 0xFFFFFFFFu) {
                 result = chosenIdx;            // stay at / return to the chosen seat
                 g_chosenSeat[id] = chosen;
                 decision = (curHandle != 0) ? 1 : 2;
             } else {
-                // Adopt a target and remember it. Counter NPCs force a counter-marker candidate.
-                std::uint32_t pick = enginePick;
-                if (counterNPC && !isCounter(pick)) {
-                    pick = firstCounter();
-                }
+                // Prefer the counter when one is available; else adopt the engine's normal pick.
+                std::uint32_t pick = counterAvail ? fc : enginePick;
                 if (pick < count) {
                     g_chosenSeat[id] = handleAt(pick);
                     result = pick;
                 } else {
                     g_chosenSeat.erase(id);
-                    result = counterNPC ? 0xFFFFFFFFu : enginePick;  // counter NPC, no counter marker -> none (stand)
+                    result = enginePick;  // graceful fallback -- never force a counter NPC to stand
                 }
                 decision = (chosen != 0) ? 3 : 0;
             }

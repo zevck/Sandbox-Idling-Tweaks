@@ -159,7 +159,8 @@ namespace MusicalChairnt::Config
 
         // Base forms that count as "the counter" - default the vanilla CounterBarLeanMarker.
         g_counterMarkers.clear();
-        const std::string markers = ini.GetValue("Roles", "CounterMarkers", "CounterBarLeanMarker");
+        const std::string markers = ini.GetValue("Roles", "CounterMarkers",
+            "CounterBarLeanMarker, Skyrim.esm|0x6CF36");
         std::stringstream ms(markers);
         std::string mitem;
         while (std::getline(ms, mitem, ',')) {
