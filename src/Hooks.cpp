@@ -16,6 +16,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 // ============================================================================
 //  Reverse-engineering notes (see project memory `re-findings-sandbox-hooks`)
@@ -95,6 +96,22 @@ namespace MusicalChairnt
         return true;
     }
 
+    // "Counter" NPCs (innkeepers) may only use the configured counter markers (e.g.
+    // CounterBarLeanMarker) - so they work the bar instead of wandering to another lean
+    // (pillar), sitting at the bar, or lying on the floor. Followers are exempt.
+    bool IsCounterNPC(RE::Actor* a_actor)
+    {
+        if (!a_actor || a_actor->IsPlayerTeammate()) {
+            return false;
+        }
+        for (auto* faction : Config::CounterFactions()) {
+            if (faction && a_actor->IsInFaction(faction)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // Per-actor "chosen seat": the candidate ObjectRefHandle we last steered this NPC
     // toward. The sandbox ends an NPC's sit activity, they stand (clearing the occupied
     // handle), then the selector re-picks -- typically a *different* seat (= musical
@@ -151,6 +168,79 @@ namespace MusicalChairnt
             return 0xFFFFFFFFu;
         };
 
+        // One-time diagnostic dump per actor: each candidate's +0x4 type and what it
+        // resolves to (ref + base FormID + EditorID), so we can see how the counter vs
+        // a pillar-lean is *actually* classified instead of assuming.
+        if (Config::LogSeatChecks()) {
+            static std::mutex s_dumpMtx;
+            static std::unordered_map<RE::FormID, std::uint32_t> s_dumpedCount;
+            const RE::FormID aid = actor->GetFormID();
+            std::scoped_lock dlk(s_dumpMtx);
+            auto& lastCount = s_dumpedCount.try_emplace(aid, 0xFFFFFFFFu).first->second;
+            if (lastCount != count) {  // re-dump whenever the candidate list size changes
+                lastCount = count;
+                const char* anm = actor->GetDisplayFullName();
+                for (std::uint32_t i = 0; i < count; ++i) {
+                    const auto e = arr + static_cast<std::uintptr_t>(i) * ExecState::kEntryStride;
+                    const std::uint32_t t = read_at<std::uint32_t>(e, 0x4);
+                    RE::RefHandle rh = read_at<std::uint32_t>(e, ExecState::kEntryHandle);
+                    RE::NiPointer<RE::TESObjectREFR> ref;
+                    RE::LookupReferenceByHandle(rh, ref);
+                    RE::FormID refF = 0, baseF = 0;
+                    std::string_view edid = "?";
+                    if (ref) {
+                        refF = ref->GetFormID();
+                        if (auto* base = ref->GetBaseObject()) {
+                            baseF = base->GetFormID();
+                            const char* e = base->GetFormEditorID();
+                            if (e && e[0] != '\0') {
+                                edid = e;
+                            }
+                        }
+                    }
+                    logger::info("[cand] {} ({:08X}) [{}] type={} ref={:08X} base={:08X} '{}'",
+                        anm, aid, i, t, refF, baseF, edid);
+                }
+            }
+        }
+
+        // Counter NPCs (innkeepers) may only use a configured counter marker (e.g.
+        // CounterBarLeanMarker) -- identified by the candidate's resolved base form -- so
+        // they work the bar, not wander to a pillar-lean or sit/lie elsewhere.
+        const bool counterNPC = IsCounterNPC(actor);
+        const auto baseFormId = [&](std::uint32_t idx) -> RE::FormID {
+            RE::RefHandle rh = read_at<std::uint32_t>(
+                arr + static_cast<std::uintptr_t>(idx) * ExecState::kEntryStride, ExecState::kEntryHandle);
+            RE::NiPointer<RE::TESObjectREFR> ref;
+            RE::LookupReferenceByHandle(rh, ref);
+            if (ref) {
+                if (auto* base = ref->GetBaseObject()) {
+                    return base->GetFormID();
+                }
+            }
+            return 0;
+        };
+        const auto isCounter = [&](std::uint32_t idx) -> bool {
+            if (idx >= count) {
+                return false;
+            }
+            const auto bf = baseFormId(idx);
+            for (const auto m : Config::CounterMarkers()) {
+                if (m == bf) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        const auto firstCounter = [&]() -> std::uint32_t {
+            for (std::uint32_t i = 0; i < count; ++i) {
+                if (isCounter(i)) {
+                    return i;
+                }
+            }
+            return 0xFFFFFFFFu;
+        };
+
         const RE::FormID id = actor->GetFormID();
         std::uint32_t result;
         int decision;  // 0 adopt-new, 1 stay-seated, 2 steer-back, 3 chosen-seat-gone
@@ -160,19 +250,27 @@ namespace MusicalChairnt
             // The seat we want this NPC in: the one they currently occupy, else the one
             // we've been steering them toward across this sandbox session.
             const std::uint32_t chosen = (curHandle != 0) ? curHandle : g_chosenSeat[id];
-            const std::uint32_t chosenIdx = findIdx(chosen);
+            std::uint32_t chosenIdx = findIdx(chosen);
+            if (counterNPC && chosenIdx != 0xFFFFFFFFu && !isCounter(chosenIdx)) {
+                chosenIdx = 0xFFFFFFFFu;  // current/chosen spot isn't a counter -> redirect to one
+            }
             if (chosenIdx != 0xFFFFFFFFu) {
                 result = chosenIdx;            // stay at / return to the chosen seat
                 g_chosenSeat[id] = chosen;
                 decision = (curHandle != 0) ? 1 : 2;
             } else {
-                // No valid chosen seat -> adopt the engine's pick and remember it.
-                if (enginePick < count) {
-                    g_chosenSeat[id] = handleAt(enginePick);
+                // Adopt a target and remember it. Counter NPCs force a counter-marker candidate.
+                std::uint32_t pick = enginePick;
+                if (counterNPC && !isCounter(pick)) {
+                    pick = firstCounter();
+                }
+                if (pick < count) {
+                    g_chosenSeat[id] = handleAt(pick);
+                    result = pick;
                 } else {
                     g_chosenSeat.erase(id);
+                    result = counterNPC ? 0xFFFFFFFFu : enginePick;  // counter NPC, no counter marker -> none (stand)
                 }
-                result = enginePick;
                 decision = (chosen != 0) ? 3 : 0;
             }
         }

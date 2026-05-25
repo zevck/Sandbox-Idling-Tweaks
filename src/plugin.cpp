@@ -37,6 +37,9 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
     SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
         if (a_msg->type == SKSE::MessagingInterface::kDataLoaded) {
             MusicalChairnt::Config::Load();
+            // Force the social-conversation chance GMSTs (stops NPCs standing to chat).
+            MusicalChairnt::Config::ApplyConversationSettings();
+            // Package-change logger (diagnostic only).
             if (MusicalChairnt::Config::LogPackageChanges()) {
                 MusicalChairnt::Hooks::InstallPackageLogger();
             }

@@ -7,8 +7,28 @@ namespace MusicalChairnt::Config
     // faction are left to sandbox/move freely (servers, bards, guards, etc.).
     void Load();
 
-    // Resolved excluded factions (empty until Load() runs).
+    // Resolved excluded factions (empty until Load() runs): sandbox freely, unmanaged.
     [[nodiscard]] const std::vector<RE::TESFaction*>& ExcludedFactions();
+
+    // "Counter" factions: restricted to the CounterMarkers below (e.g. innkeepers behind a bar).
+    [[nodiscard]] const std::vector<RE::TESFaction*>& CounterFactions();
+
+    // Base-form FormIDs that count as "the counter" (e.g. CounterBarLeanMarker). Counter-faction
+    // NPCs are steered only to candidates whose base form is one of these.
+    [[nodiscard]] const std::vector<RE::FormID>& CounterMarkers();
+
+    // [Conversations] - the actual anti-"musical chairs" fix. NPCs stand up off furniture to
+    // initiate idle NPC<->NPC conversations; mods (e.g. Realistic Conversations) raise the
+    // social-conversation chance GMSTs so this happens constantly. When SetConversationChance
+    // is true, we force fAISocialchanceForConversation / ...Interior to the values below at
+    // game load. 0 = no NPC<->NPC conversations (NPCs stay seated).
+    [[nodiscard]] bool SetConversationChance();
+    [[nodiscard]] float ConversationChance();          // fAISocialchanceForConversation
+    [[nodiscard]] float ConversationChanceInterior();  // fAISocialchanceForConversationInterior
+
+    // Applies the conversation-chance GMSTs above (when SetConversationChance). Call once
+    // after game data is loaded (kDataLoaded), after Load().
+    void ApplyConversationSettings();
 
     // [Debug] LogPackageChanges - install the per-actor package-change logger.
     [[nodiscard]] bool LogPackageChanges();
