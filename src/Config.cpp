@@ -12,6 +12,8 @@ namespace MusicalChairnt::Config
     namespace
     {
         std::vector<RE::TESFaction*> g_excluded;
+        bool g_logPackageChanges = false;
+        bool g_logSeatChecks = false;
 
         constexpr auto kIniPath = "Data/SKSE/Plugins/MusicalChairnt.ini";
         constexpr auto kDefaultFactions = "JobInnServer";
@@ -53,6 +55,16 @@ namespace MusicalChairnt::Config
         return g_excluded;
     }
 
+    bool LogPackageChanges()
+    {
+        return g_logPackageChanges;
+    }
+
+    bool LogSeatChecks()
+    {
+        return g_logSeatChecks;
+    }
+
     void Load()
     {
         g_excluded.clear();
@@ -62,6 +74,9 @@ namespace MusicalChairnt::Config
         if (ini.LoadFile(kIniPath) < 0) {
             logger::info("[config] {} not found; using default exclusion ({})", kIniPath, kDefaultFactions);
         }
+
+        g_logPackageChanges = ini.GetBoolValue("Debug", "LogPackageChanges", false);
+        g_logSeatChecks = ini.GetBoolValue("Debug", "LogSeatChecks", false);
 
         const std::string raw = ini.GetValue("Exclusions", "Factions", kDefaultFactions);
 

@@ -12,6 +12,10 @@
 #include <detours/detours.h>
 
 #include <atomic>
+#include <format>
+#include <mutex>
+#include <string>
+#include <unordered_map>
 
 // ============================================================================
 //  Reverse-engineering notes (see project memory `re-findings-sandbox-hooks`)
@@ -67,8 +71,7 @@ namespace MusicalChairnt
     static SelectorFn RealSelector = nullptr;
 
     // Throttled diagnostics (selector runs on the hot path, so never log every call).
-    static std::atomic<std::uint64_t> g_calls{ 0 };
-    static std::atomic<std::uint64_t> g_preventedHops{ 0 };
+    static std::atomic<bool> g_firstLogged{ false };
 
     // Whether the keep-seat rule applies to this NPC.
     //   - Followers / player-teammates: always managed (override; a recruited
@@ -92,54 +95,207 @@ namespace MusicalChairnt
         return true;
     }
 
+    // Per-actor "chosen seat": the candidate ObjectRefHandle we last steered this NPC
+    // toward. The sandbox ends an NPC's sit activity, they stand (clearing the occupied
+    // handle), then the selector re-picks -- typically a *different* seat (= musical
+    // chairs). Remembering and re-steering to the chosen seat keeps them at one spot;
+    // the "hold while still seated" case is just when the chosen seat == the occupied one.
+    static std::mutex g_seatMtx;
+    static std::unordered_map<RE::FormID, std::uint32_t> g_chosenSeat;
+
     std::uint32_t HookSelector(std::uintptr_t a_execState, std::uintptr_t a_actor)
     {
         auto* actor = reinterpret_cast<RE::Actor*>(a_actor);
         const bool isActor = actor && actor->GetFormType() == RE::FormType::ActorCharacter;
 
-        if (g_calls.fetch_add(1, std::memory_order_relaxed) == 0) {
+        if (!g_firstLogged.exchange(true, std::memory_order_relaxed)) {
             logger::info("[hook] selector fired for the first time - hook is live (sample actor: {})",
                 isActor ? actor->GetDisplayFullName() : "<non-actor>");
         }
 
         const std::uint32_t enginePick = RealSelector(a_execState, a_actor);
 
-        if (isActor && !ShouldManage(actor)) {
-            return enginePick;  // role-excluded (or its job needs movement) -> vanilla sandbox
+        if (!isActor || !ShouldManage(actor)) {
+            return enginePick;  // non-actor, or role-excluded (servers etc.) -> vanilla sandbox
         }
 
-        constexpr std::uint32_t kInvalidHandle = 0;  // ObjectRefHandle "none"
         const auto curHandle = read_at<std::uint32_t>(a_execState, ExecState::kCurrentHandle);
-        if (curHandle == kInvalidHandle) {
-            return enginePick;  // not seated yet -> let the NPC choose
-        }
-
         const auto arr = read_at<std::uintptr_t>(a_execState, ExecState::kCandidateArray);
         const auto count = read_at<std::uint32_t>(a_execState, ExecState::kCandidateCount);
-        if (arr == 0) {
-            return enginePick;
+
+        constexpr std::uint32_t kMaxCandidates = 512;
+        if (arr == 0 || count == 0 || count > kMaxCandidates) {
+            if (count > kMaxCandidates) {  // implausible -> exec-state layout mismatch; fail safe + warn once
+                static std::atomic<bool> s_warned{ false };
+                if (!s_warned.exchange(true, std::memory_order_relaxed)) {
+                    logger::warn("[hook] implausible candidate count ({}) - exec-state offsets likely don't "
+                                 "match runtime {}; disabled on this version",
+                        count, REL::Module::get().version().string());
+                }
+            }
+            return enginePick;  // no candidate list to steer within
         }
 
-        for (std::uint32_t i = 0; i < count; ++i) {
-            const auto entry = arr + static_cast<std::uintptr_t>(i) * ExecState::kEntryStride;
-            if (read_at<std::uint32_t>(entry, ExecState::kEntryHandle) == curHandle) {
-                if (enginePick != i) {
-                    // The engine wanted a different seat; we kept the current one.
-                    const auto n = g_preventedHops.fetch_add(1, std::memory_order_relaxed) + 1;
-                    if (n == 1 || (n % 50) == 0) {
-                        logger::info("[hook] prevented furniture hop #{} (kept idx {}, engine wanted {})",
-                            n, i, enginePick);
+        const auto handleAt = [&](std::uint32_t idx) -> std::uint32_t {
+            return read_at<std::uint32_t>(
+                arr + static_cast<std::uintptr_t>(idx) * ExecState::kEntryStride, ExecState::kEntryHandle);
+        };
+        const auto findIdx = [&](std::uint32_t h) -> std::uint32_t {
+            if (h != 0) {
+                for (std::uint32_t i = 0; i < count; ++i) {
+                    if (handleAt(i) == h) {
+                        return i;
                     }
                 }
-                return i;  // current seat is still valid -> stay put
+            }
+            return 0xFFFFFFFFu;
+        };
+
+        const RE::FormID id = actor->GetFormID();
+        std::uint32_t result;
+        int decision;  // 0 adopt-new, 1 stay-seated, 2 steer-back, 3 chosen-seat-gone
+
+        {
+            std::scoped_lock lock(g_seatMtx);
+            // The seat we want this NPC in: the one they currently occupy, else the one
+            // we've been steering them toward across this sandbox session.
+            const std::uint32_t chosen = (curHandle != 0) ? curHandle : g_chosenSeat[id];
+            const std::uint32_t chosenIdx = findIdx(chosen);
+            if (chosenIdx != 0xFFFFFFFFu) {
+                result = chosenIdx;            // stay at / return to the chosen seat
+                g_chosenSeat[id] = chosen;
+                decision = (curHandle != 0) ? 1 : 2;
+            } else {
+                // No valid chosen seat -> adopt the engine's pick and remember it.
+                if (enginePick < count) {
+                    g_chosenSeat[id] = handleAt(enginePick);
+                } else {
+                    g_chosenSeat.erase(id);
+                }
+                result = enginePick;
+                decision = (chosen != 0) ? 3 : 0;
             }
         }
-        return enginePick;  // current seat is gone from the pool -> allow a real re-pick
+
+        // Per-actor diagnostics, logged only when the outcome changes.
+        if (Config::LogSeatChecks()) {
+            struct SeatRec {
+                int           dec;
+                std::uint32_t res;
+                std::uint32_t eng;
+                std::uint32_t cur;
+                bool operator==(const SeatRec&) const = default;
+            };
+            static std::mutex s_logMtx;
+            static std::unordered_map<RE::FormID, SeatRec> s_last;
+            const SeatRec rec{ decision, result, enginePick, curHandle };
+            std::scoped_lock lk(s_logMtx);
+            auto it = s_last.find(id);
+            if (it == s_last.end() || !(it->second == rec)) {
+                s_last[id] = rec;
+                const char* nm = actor->GetDisplayFullName();
+                switch (decision) {
+                case 0:
+                    logger::info("[seat] {} ({:08X}): no prior seat -> steering to idx {}", nm, id, result);
+                    break;
+                case 1:
+                    if (enginePick != result) {
+                        logger::info("[seat] {} ({:08X}): HELD seated idx {} (engine wanted {})", nm, id, result, enginePick);
+                    } else {
+                        logger::info("[seat] {} ({:08X}): seated idx {} (engine agreed)", nm, id, result);
+                    }
+                    break;
+                case 2:
+                    logger::info("[seat] {} ({:08X}): steering back to seat idx {} (engine wanted {})", nm, id, result, enginePick);
+                    break;
+                case 3:
+                    logger::info("[seat] {} ({:08X}): chosen seat gone -> adopts idx {}", nm, id, result);
+                    break;
+                }
+            }
+        }
+        return result;
     }
 
     // #3 rented-room intruder (TODO): detour the per-candidate FILTER to drop
     //    furniture owned by another actor / in player-rented space.
     //    SE FUN_14041f360 / AE FUN_140479c00 -> REL::RelocationID(28275, 29021)
+
+    // ------------------------------------------------------------------------
+    //  Debug: per-actor AI package-change logger (opt-in via [Debug] config).
+    //  Detours Actor::EvaluatePackage and logs when an actor's current package
+    //  FormID changes - useful for untangling AI-overhaul / custom-interior churn.
+    // ------------------------------------------------------------------------
+    using EvalPackageFn = void (*)(RE::Actor*, bool, bool);
+    static EvalPackageFn RealEvalPackage = nullptr;
+
+    std::string_view PackageSource(RE::TESPackage* a_pkg)
+    {
+        if (!a_pkg) {
+            return "<none>";
+        }
+        auto* file = a_pkg->GetFile(0);
+        return file ? file->GetFilename() : "<dynamic>";  // source plugin -> identifies the mod
+    }
+
+    // EditorID is only populated when something maintains the EditorID map
+    // (po3's Tweaks etc.); otherwise GetFormEditorID() returns "".
+    std::string_view EditorIDOf(RE::TESForm* a_form)
+    {
+        if (!a_form) {
+            return "<none>";
+        }
+        const char* edid = a_form->GetFormEditorID();
+        return (edid && edid[0] != '\0') ? std::string_view{ edid } : "<no-edid>";
+    }
+
+    struct PkgState
+    {
+        RE::FormID   pkg = 0;
+        std::int32_t proc = -1;
+    };
+
+    void EvalPackageHook(RE::Actor* a_actor, bool a_immediate, bool a_resetAI)
+    {
+        RealEvalPackage(a_actor, a_immediate, a_resetAI);
+        if (!a_actor || a_actor->GetFormType() != RE::FormType::ActorCharacter) {
+            return;
+        }
+        const RE::FormID id = a_actor->GetFormID();
+        const bool loaded = a_actor->Is3DLoaded();
+
+        static std::mutex s_mtx;
+        static std::unordered_map<RE::FormID, PkgState> s_last;
+        std::scoped_lock lock(s_mtx);
+
+        auto it = s_last.find(id);
+        if (!loaded) {
+            if (it != s_last.end()) {
+                s_last.erase(it);  // forget unloaded actors so re-entering logs fresh
+            }
+            return;
+        }
+
+        // Track the (package, procedureIndex) pair. AI-overhaul packages are often one
+        // procedure-tree TESPackage whose FormID never changes while the active procedure
+        // (sandbox / travel / patrol) does - so the procedureIndex is the real signal.
+        auto* aiProc = a_actor->GetActorRuntimeData().currentProcess;
+        RE::TESPackage* pkg = aiProc ? aiProc->currentPackage.package : nullptr;
+        const PkgState cur{ pkg ? pkg->GetFormID() : 0,
+            aiProc ? aiProc->currentPackage.currentProcedureIndex : -1 };
+        const auto procType = pkg ? static_cast<std::uint32_t>(pkg->procedureType.get()) : 0xFFFFFFFFu;
+
+        if (it == s_last.end()) {
+            logger::info("[pkg] {} ({:08X}) entered: pkg {:08X} '{}' [{}] procType {} procIdx {}",
+                a_actor->GetDisplayFullName(), id, cur.pkg, EditorIDOf(pkg), PackageSource(pkg), procType, cur.proc);
+            s_last.emplace(id, cur);
+        } else if (it->second.pkg != cur.pkg || it->second.proc != cur.proc) {
+            logger::info("[pkg] {} ({:08X}): pkg {:08X} '{}' [{}] procType {} procIdx {} (was pkg {:08X} idx {})",
+                a_actor->GetDisplayFullName(), id, cur.pkg, EditorIDOf(pkg), PackageSource(pkg), procType, cur.proc,
+                it->second.pkg, it->second.proc);
+            it->second = cur;
+        }
+    }
 }
 
 namespace MusicalChairnt::Hooks
@@ -159,6 +315,23 @@ namespace MusicalChairnt::Hooks
             logger::info("[hook] sandbox selector detoured (keep-current-seat) @ {:X}", target.address());
         } else {
             logger::error("[hook] failed to detour sandbox selector: {}", result);
+        }
+    }
+
+    void InstallPackageLogger()
+    {
+        REL::Relocation<std::uintptr_t> target{ REL::RelocationID(36407, 37401) };  // Actor::EvaluatePackage
+        RealEvalPackage = reinterpret_cast<EvalPackageFn>(target.address());
+
+        DetourTransactionBegin();
+        DetourUpdateThread(::GetCurrentThread());
+        DetourAttach(&reinterpret_cast<PVOID&>(RealEvalPackage), reinterpret_cast<PVOID>(&EvalPackageHook));
+        const LONG result = DetourTransactionCommit();
+
+        if (result == NO_ERROR) {
+            logger::info("[hook] package-change logger installed @ {:X}", target.address());
+        } else {
+            logger::error("[hook] failed to install package logger: {}", result);
         }
     }
 }
