@@ -33,16 +33,25 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 
     MusicalChairnt::Hooks::Install();
 
-    // Resolve the excluded-faction config once game data is available.
     SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
-        if (a_msg->type == SKSE::MessagingInterface::kDataLoaded) {
+        switch (a_msg->type) {
+        case SKSE::MessagingInterface::kDataLoaded:
             MusicalChairnt::Config::Load();
-            // Force the social-conversation chance GMSTs (stops NPCs standing to chat).
             MusicalChairnt::Config::ApplyConversationSettings();
-            // Package-change logger (diagnostic only).
             if (MusicalChairnt::Config::LogPackageChanges()) {
                 MusicalChairnt::Hooks::InstallPackageLogger();
             }
+            break;
+        case SKSE::MessagingInterface::kPostLoadGame:
+        case SKSE::MessagingInterface::kNewGame:
+            // Re-apply the conversation GMSTs AFTER the save loads. kDataLoaded runs at the main
+            // menu; loading a save can restore the value baked into the save and override our set,
+            // so we force it again here (this is when it actually matters for gameplay). The
+            // logged old-value also tells us whether the save was overriding us.
+            MusicalChairnt::Config::ApplyConversationSettings();
+            break;
+        default:
+            break;
         }
     });
 

@@ -407,8 +407,11 @@ namespace MusicalChairnt::Hooks
 {
     void Install()
     {
-        // Selector: SE FUN_14041e940 / AE FUN_140479230 (VR resolves via the SE id).
-        REL::Relocation<std::uintptr_t> target{ REL::RelocationID(28272, 29011) };
+        // Selector: SE FUN_14041e940 / AE FUN_140479230 / VR FUN_14042e490.
+        // The VR Address Library does NOT contain SE id 28272 (this sandbox function was never
+        // mapped into it), so the 2-arg RELOCATION_ID hard-fails plugin load on VR. Supply the VR
+        // offset directly via VariantID (RE'd from SkyrimVR.exe 1.4.15: 0x14042E490 -> offset 0x42E490).
+        REL::Relocation<std::uintptr_t> target{ REL::VariantID(28272, 29011, 0x42E490) };
         RealSelector = reinterpret_cast<SelectorFn>(target.address());
 
         DetourTransactionBegin();
@@ -425,6 +428,8 @@ namespace MusicalChairnt::Hooks
 
     void InstallPackageLogger()
     {
+        // EvaluatePackage's SE id 36407 is present in the VR Address Library (verified), so the
+        // 2-arg RELOCATION_ID resolves on SE/AE/VR alike.
         REL::Relocation<std::uintptr_t> target{ REL::RelocationID(36407, 37401) };  // Actor::EvaluatePackage
         RealEvalPackage = reinterpret_cast<EvalPackageFn>(target.address());
 

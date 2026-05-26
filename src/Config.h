@@ -26,8 +26,9 @@ namespace MusicalChairnt::Config
     [[nodiscard]] float ConversationChance();          // fAISocialchanceForConversation
     [[nodiscard]] float ConversationChanceInterior();  // fAISocialchanceForConversationInterior
 
-    // Applies the conversation-chance GMSTs above (when SetConversationChance). Call once
-    // after game data is loaded (kDataLoaded), after Load().
+    // Applies the conversation-chance GMSTs above (when SetConversationChance). Call after game
+    // data is loaded (kDataLoaded) and on each game load (kPostLoadGame/kNewGame), since a save
+    // can restore the value baked into it.
     void ApplyConversationSettings();
 
     // [Debug] LogPackageChanges - install the per-actor package-change logger.
