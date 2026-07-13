@@ -16,3 +16,4 @@ CMakeFiles/
 skyrimse.ppj
 SkyrimSE.code-workspace
 *.pdb
+/logs

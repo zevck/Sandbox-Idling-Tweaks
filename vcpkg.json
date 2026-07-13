@@ -1,8 +1,8 @@
 {
   "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg/master/scripts/vcpkg.schema.json",
-  "name": "musical-chairnt",
-  "version-string": "1.0.0",
-  "description": "Stops NPCs from playing musical chairs with sandbox furniture.",
+  "name": "sandbox-idling-tweaks",
+  "version-string": "0.1.0",
+  "description": "SKSE plugin: keeps NPCs in place (no musical chairs), steers innkeepers to the bar, keeps random NPCs off profession crafting stations.",
   "supports": "windows & x64",
   "builtin-baseline": "ee12231b20c95013c6638d845d04c91559a1d1ff",
   "dependencies": [

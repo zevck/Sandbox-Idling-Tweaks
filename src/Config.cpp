@@ -3,24 +3,34 @@
 
 #include <SimpleIni.h>
 
+#include <cctype>
 #include <sstream>
 #include <string>
+#include <type_traits>
 #include <vector>
 
-namespace MusicalChairnt::Config
+namespace SIT::Config
 {
     namespace
     {
-        std::vector<RE::TESFaction*> g_excluded;
-        std::vector<RE::TESFaction*> g_counter;
-        std::vector<RE::FormID>      g_counterMarkers;
-        bool g_logPackageChanges = false;
-        bool g_logSeatChecks = false;
-        bool g_setConversationChance = true;
-        float g_conversationChance = 0.0f;
-        float g_conversationChanceInterior = 0.0f;
+        bool  g_holdSeats = true;
+        bool  g_enableCounter = true;
+        bool  g_enableCraftingGate = true;
+        Level g_logLevel = Level::Info;
+        std::string g_logActorFilter;
 
-        constexpr auto kIniPath = "Data/SKSE/Plugins/MusicalChairnt.ini";
+        std::vector<RE::TESFaction*> g_excluded;
+        std::vector<RE::TESFaction*> g_counterFactions;
+        std::vector<RE::FormID>      g_counterMarkers;
+        std::vector<CraftingRule>    g_craftingRules;
+
+        constexpr auto kIniPath = "Data/SKSE/Plugins/SandboxIdlingTweaks.ini";
+
+        // Default smithing keyword set (vanilla crafting keyword EditorIDs). Alchemy/enchanting are
+        // matched by furniture workbench type, not keywords (they have none).
+        constexpr auto kDefaultSmithingKeywords =
+            "CraftingSmithingForge, CraftingSmithingSkyforge, CraftingSmithingSharpeningWheel, "
+            "CraftingSmithingArmorTable, CraftingTanningRack";
 
         std::string trim(std::string_view a_in)
         {
@@ -33,8 +43,12 @@ namespace MusicalChairnt::Config
             return std::string{ a_in.substr(b, e - b + 1) };
         }
 
-        // Accepts an EditorID ("JobInnServer") or a form id ("Plugin.esm|0x1A668").
-        RE::TESFaction* resolve(const std::string& a_token)
+        // Accepts an EditorID ("JobInnServer") or "Plugin.esm|0x1A668". NOTE: the typed
+        // LookupForm<T>/LookupByEditorID<T> do a form-type check that has no FORMTYPE for the
+        // generic TESForm base, so for T == TESForm we must use the untyped overloads (otherwise
+        // FormID lookups like a counter marker silently fail).
+        template <class T>
+        T* resolveForm(const std::string& a_token)
         {
             if (const auto bar = a_token.find('|'); bar != std::string::npos) {
                 const auto plugin = trim(a_token.substr(0, bar));
@@ -46,133 +60,205 @@ namespace MusicalChairnt::Config
                     return nullptr;
                 }
                 if (auto* dh = RE::TESDataHandler::GetSingleton()) {
-                    return dh->LookupForm<RE::TESFaction>(id, plugin);
+                    if constexpr (std::is_same_v<T, RE::TESForm>) {
+                        return dh->LookupForm(id, plugin);
+                    } else {
+                        return dh->LookupForm<T>(id, plugin);
+                    }
                 }
                 return nullptr;
             }
-            return RE::TESForm::LookupByEditorID<RE::TESFaction>(a_token);
-        }
-
-        // Resolves an EditorID or "Plugin.esm|0xID" to a base-form FormID (0 on failure).
-        RE::FormID resolveFormID(const std::string& a_token)
-        {
-            RE::TESForm* form = nullptr;
-            if (const auto bar = a_token.find('|'); bar != std::string::npos) {
-                const auto plugin = trim(a_token.substr(0, bar));
-                const auto idStr = trim(a_token.substr(bar + 1));
-                try {
-                    const auto id = static_cast<RE::FormID>(std::stoul(idStr, nullptr, 16));
-                    if (auto* dh = RE::TESDataHandler::GetSingleton()) {
-                        form = dh->LookupForm(id, plugin);
-                    }
-                } catch (...) {
-                    return 0;
-                }
+            if constexpr (std::is_same_v<T, RE::TESForm>) {
+                return RE::TESForm::LookupByEditorID(a_token);
             } else {
-                form = RE::TESForm::LookupByEditorID(a_token);
+                return RE::TESForm::LookupByEditorID<T>(a_token);
             }
-            return form ? form->GetFormID() : 0;
         }
 
-        void resolveList(CSimpleIniA& a_ini, const char* a_section, const char* a_key,
-            const char* a_default, const char* a_label, std::vector<RE::TESFaction*>& a_out)
+        void forEachToken(const std::string& a_raw, auto&& a_fn)
+        {
+            std::stringstream ss(a_raw);
+            std::string item;
+            while (std::getline(ss, item, ',')) {
+                if (const auto tok = trim(item); !tok.empty()) {
+                    a_fn(tok);
+                }
+            }
+        }
+
+        template <class T>
+        void resolveFormList(CSimpleIniA& a_ini, const char* a_sec, const char* a_key,
+            const char* a_default, const char* a_label, std::vector<T*>& a_out)
         {
             a_out.clear();
-            const std::string raw = a_ini.GetValue(a_section, a_key, a_default);
-            std::stringstream ss(raw);
-            std::string item;
-            std::size_t requested = 0;
-            while (std::getline(ss, item, ',')) {
-                const auto tok = trim(item);
-                if (tok.empty()) {
-                    continue;
-                }
-                ++requested;
-                if (auto* f = resolve(tok)) {
+            forEachToken(a_ini.GetValue(a_sec, a_key, a_default), [&](const std::string& tok) {
+                if (auto* f = resolveForm<T>(tok)) {
                     a_out.push_back(f);
-                    logger::info("[config] {} faction '{}' -> {:08X}", a_label, tok, f->GetFormID());
+                    logger::info("[config] {} '{}' -> {:08X}", a_label, tok, f->GetFormID());
                 } else {
-                    logger::warn("[config] could not resolve {} faction '{}' "
-                                 "(EditorID needs the EditorID map; otherwise use Plugin.esm|0xID)",
+                    logger::warn("[config] could not resolve {} '{}' "
+                                 "(EditorID needs the EditorID map; else use Plugin.esm|0xID)",
                         a_label, tok);
                 }
+            });
+        }
+
+        void resolveFormIDList(CSimpleIniA& a_ini, const char* a_sec, const char* a_key,
+            const char* a_default, const char* a_label, std::vector<RE::FormID>& a_out)
+        {
+            a_out.clear();
+            forEachToken(a_ini.GetValue(a_sec, a_key, a_default), [&](const std::string& tok) {
+                if (auto* f = resolveForm<RE::TESForm>(tok)) {
+                    a_out.push_back(f->GetFormID());
+                    logger::info("[config] {} '{}' -> {:08X}", a_label, tok, f->GetFormID());
+                } else {
+                    logger::warn("[config] could not resolve {} '{}'", a_label, tok);
+                }
+            });
+        }
+
+        // TESFurniture workbench type, by name (case-insensitive) or raw 0-7. 0xFF = unrecognized.
+        std::uint8_t benchTypeFromToken(std::string a_tok)
+        {
+            for (auto& c : a_tok) {
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
             }
-            logger::info("[config] resolved {} of {} {} factions", a_out.size(), requested, a_label);
+            struct Entry { const char* name; std::uint8_t value; };
+            constexpr Entry kTable[] = {
+                { "none", 0 }, { "createobject", 1 }, { "smithingweapon", 2 }, { "enchanting", 3 },
+                { "enchantingexperiment", 4 }, { "alchemy", 5 }, { "alchemyexperiment", 6 }, { "smithingarmor", 7 }
+            };
+            for (const auto& e : kTable) {
+                if (a_tok == e.name) {
+                    return e.value;
+                }
+            }
+            try {
+                if (const auto v = std::stoul(a_tok); v <= 7) {
+                    return static_cast<std::uint8_t>(v);
+                }
+            } catch (...) {}
+            return 0xFF;
+        }
+
+        void resolveBenchTypeList(CSimpleIniA& a_ini, const char* a_sec, const char* a_key,
+            const char* a_default, const char* a_label, std::vector<std::uint8_t>& a_out)
+        {
+            a_out.clear();
+            forEachToken(a_ini.GetValue(a_sec, a_key, a_default), [&](const std::string& tok) {
+                if (const auto bt = benchTypeFromToken(tok); bt <= 7) {
+                    a_out.push_back(bt);
+                    logger::info("[config] {} bench type '{}' -> {}", a_label, tok, bt);
+                } else {
+                    logger::warn("[config] unknown {} bench type '{}'", a_label, tok);
+                }
+            });
+        }
+
+        Level levelFromToken(std::string a_tok)
+        {
+            for (auto& c : a_tok) {
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            }
+            if (a_tok == "off")   return Level::Off;
+            if (a_tok == "debug") return Level::Debug;
+            if (a_tok == "trace") return Level::Trace;
+            if (a_tok != "info") {
+                logger::warn("[config] unknown LogLevel '{}' - using 'info'", a_tok);
+            }
+            return Level::Info;
+        }
+
+        // Opens the INI, or reports why it couldn't. Missing file = defaults (not an error).
+        bool openIni(CSimpleIniA& a_ini)
+        {
+            a_ini.SetUnicode();
+            if (a_ini.LoadFile(kIniPath) < 0) {
+                logger::warn("[config] {} not found or unreadable - using built-in defaults", kIniPath);
+                return false;
+            }
+            return true;
         }
     }
 
-    const std::vector<RE::TESFaction*>& ExcludedFactions() { return g_excluded; }
-    const std::vector<RE::TESFaction*>& CounterFactions() { return g_counter; }
-    const std::vector<RE::FormID>& CounterMarkers() { return g_counterMarkers; }
-    bool LogPackageChanges() { return g_logPackageChanges; }
-    bool LogSeatChecks() { return g_logSeatChecks; }
-    bool SetConversationChance() { return g_setConversationChance; }
-    float ConversationChance() { return g_conversationChance; }
-    float ConversationChanceInterior() { return g_conversationChanceInterior; }
+    Level LogLevel() { return g_logLevel; }
+    bool  LogAtLeast(Level a_level) { return static_cast<int>(g_logLevel) >= static_cast<int>(a_level); }
+    const std::string& LogActorFilter() { return g_logActorFilter; }
 
-    void ApplyConversationSettings()
-    {
-        if (!g_setConversationChance) {
-            return;
-        }
-        auto* gmsts = RE::GameSettingCollection::GetSingleton();
-        if (!gmsts) {
-            logger::warn("[config] GameSettingCollection unavailable; cannot set conversation chance");
-            return;
-        }
-        const auto apply = [&](const char* a_name, float a_value) {
-            if (auto* setting = gmsts->GetSetting(a_name)) {
-                const float old = setting->GetFloat();
-                setting->data.f = a_value;
-                logger::info("[config] {} {} -> {}", a_name, old, a_value);
-            } else {
-                logger::warn("[config] GMST '{}' not found", a_name);
-            }
-        };
-        apply("fAISocialchanceForConversation", g_conversationChance);
-        apply("fAISocialchanceForConversationInterior", g_conversationChanceInterior);
-    }
-
-    void Load()
+    // Plain INI values only -- no form lookups, so this is safe at plugin load (before game data).
+    void LoadSettings()
     {
         CSimpleIniA ini;
-        ini.SetUnicode();
-        if (ini.LoadFile(kIniPath) < 0) {
-            logger::info("[config] {} not found; using defaults", kIniPath);
+        openIni(ini);
+
+        g_logLevel = levelFromToken(ini.GetValue("Debug", "LogLevel", "info"));
+        g_logActorFilter = trim(ini.GetValue("Debug", "LogActorFilter", ""));
+
+        g_holdSeats = ini.GetBoolValue("General", "HoldSeats", true);
+        g_enableCounter = ini.GetBoolValue("Counter", "EnableCounter", true);
+        g_enableCraftingGate = ini.GetBoolValue("Professions", "EnableCraftingGate", true);
+    }
+
+    bool HoldSeats() { return g_holdSeats; }
+    bool EnableCounter() { return g_enableCounter; }
+    bool EnableCraftingGate() { return g_enableCraftingGate; }
+    const std::vector<RE::TESFaction*>& ExcludedFactions() { return g_excluded; }
+    const std::vector<RE::TESFaction*>& CounterFactions() { return g_counterFactions; }
+    const std::vector<RE::FormID>& CounterMarkers() { return g_counterMarkers; }
+    const std::vector<CraftingRule>& CraftingRules() { return g_craftingRules; }
+
+    // Faction/keyword/marker lookups. Requires game data -> kDataLoaded, not plugin load.
+    void ResolveForms()
+    {
+        CSimpleIniA ini;
+        openIni(ini);
+
+        resolveFormList<RE::TESFaction>(ini, "Exclusions", "Factions", "JobInnServer, JobBlacksmithFaction", "excluded faction", g_excluded);
+        resolveFormList<RE::TESFaction>(ini, "Counter", "CounterFactions", "JobInnkeeperFaction", "counter faction", g_counterFactions);
+        resolveFormIDList(ini, "Counter", "CounterMarkers", "CounterBarLeanMarker, Skyrim.esm|0x6CF36", "counter marker", g_counterMarkers);
+
+        // Crafting station categories -> factions allowed to use them. Every category is identified
+        // the same way: a keyword list AND/OR a workbench-type list (a station matches on either).
+        // Smithing uses keywords (forge/grindstone/workbench/tanning can't be told from a cookpot by
+        // workbench type alone); alchemy/enchanting tables carry no crafting keyword so they use the
+        // workbench type. The defaults reflect that, but any category can use either mechanism.
+        g_craftingRules.clear();
+        const auto addRule = [&](const char* a_kwKey, const char* a_kwDef, const char* a_btKey,
+                                 const char* a_btDef, const char* a_facKey, const char* a_facDef,
+                                 const char* a_label) {
+            CraftingRule r;
+            r.name = a_label;
+            resolveFormList<RE::BGSKeyword>(ini, "Professions", a_kwKey, a_kwDef, a_label, r.keywords);
+            resolveBenchTypeList(ini, "Professions", a_btKey, a_btDef, a_label, r.benchTypes);
+            resolveFormList<RE::TESFaction>(ini, "Professions", a_facKey, a_facDef, a_label, r.factions);
+            g_craftingRules.push_back(std::move(r));
+        };
+        addRule("SmithingKeywords", kDefaultSmithingKeywords, "SmithingBenchTypes", "",
+            "SmithingFactions", "JobBlacksmithFaction", "smithing");
+        addRule("AlchemyKeywords", "", "AlchemyBenchTypes", "Alchemy, AlchemyExperiment",
+            "AlchemyFactions", "JobApothecaryFaction, JobCourtWizardFaction, JobSpellFaction, CollegeofWinterholdFaction", "alchemy");
+        addRule("EnchantingKeywords", "", "EnchantingBenchTypes", "Enchanting, EnchantingExperiment",
+            "EnchantingFactions", "JobCourtWizardFaction, JobSpellFaction, CollegeofWinterholdFaction", "enchanting");
+
+        logger::info("[config] resolved: {} excluded factions, {} counter factions, {} counter markers, "
+                     "{} crafting rules", g_excluded.size(), g_counterFactions.size(),
+            g_counterMarkers.size(), g_craftingRules.size());
+
+        // An empty list where the user asked for entries means every EditorID failed to resolve --
+        // usually a missing mod or a typo. Call it out loudly; it silently disables the feature.
+        if (g_excluded.empty()) {
+            logger::warn("[config] NO excluded factions resolved - every NPC will be managed");
         }
-
-        g_logPackageChanges = ini.GetBoolValue("Debug", "LogPackageChanges", false);
-        g_logSeatChecks = ini.GetBoolValue("Debug", "LogSeatChecks", false);
-
-        g_setConversationChance = ini.GetBoolValue("Conversations", "SetConversationChance", true);
-        g_conversationChance = static_cast<float>(
-            ini.GetDoubleValue("Conversations", "ConversationChance", 0.0));
-        g_conversationChanceInterior = static_cast<float>(
-            ini.GetDoubleValue("Conversations", "ConversationChanceInterior", 0.0));
-        logger::info("[config] SetConversationChance={} ({}, interior {})",
-            g_setConversationChance, g_conversationChance, g_conversationChanceInterior);
-
-        // Fully excluded -> sandbox freely (inn servers, etc.)
-        resolveList(ini, "Exclusions", "Factions", "JobInnServer", "excluded", g_excluded);
-        // Restricted to the counter markers below (e.g. innkeepers at the bar).
-        resolveList(ini, "Roles", "CounterFactions", "JobInnkeeperFaction", "counter", g_counter);
-
-        // Base forms that count as "the counter" - default the vanilla CounterBarLeanMarker.
-        g_counterMarkers.clear();
-        const std::string markers = ini.GetValue("Roles", "CounterMarkers",
-            "CounterBarLeanMarker, Skyrim.esm|0x6CF36");
-        std::stringstream ms(markers);
-        std::string mitem;
-        while (std::getline(ms, mitem, ',')) {
-            const auto tok = trim(mitem);
-            if (tok.empty()) {
-                continue;
-            }
-            if (const auto fid = resolveFormID(tok); fid != 0) {
-                g_counterMarkers.push_back(fid);
-                logger::info("[config] counter marker '{}' -> {:08X}", tok, fid);
-            } else {
-                logger::warn("[config] could not resolve counter marker '{}'", tok);
+        if (g_enableCounter && (g_counterFactions.empty() || g_counterMarkers.empty())) {
+            logger::warn("[config] EnableCounter is on but counter factions/markers are empty - "
+                         "innkeepers will NOT be steered to the bar");
+        }
+        if (g_enableCraftingGate) {
+            for (std::size_t i = 0; i < g_craftingRules.size(); ++i) {
+                const auto& r = g_craftingRules[i];
+                if (r.keywords.empty() && r.benchTypes.empty()) {
+                    logger::warn("[config] crafting rule #{} matches nothing (no keywords, no bench types)", i);
+                }
             }
         }
     }
